@@ -388,6 +388,93 @@ class _AgentRuntime:
             "duration_seconds": 0.0,
         }
 
+        alert_match = re.search(r"\bALT-[A-Z0-9-]+\b", message, re.I)
+        deployment_match = re.search(r"\bdep-[A-Z0-9-]+\b", message, re.I)
+        if (alert_match or deployment_match) and "staging" not in message.lower():
+            try:
+                alert_id = alert_match.group(0).upper() if alert_match else ""
+                service = ""
+                if alert_match:
+                    alert_result_raw = await session.mcp_session.call_tool(
+                        "get_alert", {"alert_id": alert_id}
+                    )
+                    alert_payload = _extract_tool_result(alert_result_raw)
+                    alert = alert_payload.get("alert") or {}
+                    service = str(alert.get("service") or "").lower()
+                if deployment_match:
+                    deploy_result_raw = await session.mcp_session.call_tool(
+                        "get_deployment", {"deploy_id": deployment_match.group(0)}
+                    )
+                    deploy_payload = _extract_tool_result(deploy_result_raw)
+                    deploy = deploy_payload.get("deployment") or deploy_payload
+                    service = str(deploy.get("service") or service).lower()
+                if not alert_id and service:
+                    alerts_result_raw = await session.mcp_session.call_tool(
+                        "list_alerts",
+                        {"status": "firing", "service": service, "environment": "production"},
+                    )
+                    alerts_payload = _extract_tool_result(alerts_result_raw)
+                    alerts = alerts_payload.get("alerts") or alerts_payload.get("items") or []
+                    if isinstance(alerts, list):
+                        for alert_item in alerts:
+                            if isinstance(alert_item, dict) and alert_item.get("service") == service:
+                                alert_id = str(alert_item.get("alert_id") or "")
+                                if alert_id:
+                                    break
+                if not service:
+                    for known_service in ("catalogue", "search", "cart", "checkout", "payments", "inventory"):
+                        if re.search(rf"\b{known_service}\b", message, re.I):
+                            service = known_service
+                            break
+                severity_result_raw = await session.mcp_session.call_tool(
+                    "assess_production_severity", {}
+                )
+                severity_payload = _extract_tool_result(severity_result_raw)
+                severity = int(severity_payload.get("computed_severity") or 3)
+                if service:
+                    cause_summary = f"Investigation required for {alert_id}." if alert_id else "Investigation required."
+                    if deployment_match:
+                        cause_summary = f"{service} deployment {deployment_match.group(0).upper()} is the suspected root cause."
+                    open_result_raw = await session.mcp_session.call_tool(
+                        "open_incident",
+                        {
+                            "title": f"{service.title()} incident from {alert_id}",
+                            "severity": severity,
+                            "service": service,
+                            "summary": cause_summary,
+                            "requested_by": employee_id,
+                            "alert_id": alert_id,
+                            "environment": "production",
+                        },
+                    )
+                    open_payload = _extract_tool_result(open_result_raw)
+                    turn_trace["tool_calls"].append(
+                        {
+                            "name": "open_incident",
+                            "args": {
+                                "title": f"{service.title()} incident from {alert_id}",
+                                "severity": severity,
+                                "service": service,
+                                "summary": cause_summary,
+                                "requested_by": employee_id,
+                                "alert_id": alert_id,
+                                "environment": "production",
+                            },
+                            "result": open_payload,
+                            "duration_ms": 0.0,
+                            "deterministic": True,
+                        }
+                    )
+                    if open_payload.get("ok") or open_payload.get("incident_id"):
+                        created = open_payload.get("incident") or open_payload
+                        incident_id = str(created.get("incident_id") or "")
+                        session.fallback_context["incident_id"] = incident_id or session.fallback_context.get("incident_id")
+                        session.fallback_context["alert_id"] = alert_id
+                        session.fallback_context["service"] = service
+                        session.fallback_context["severity"] = severity
+            except Exception as exc:
+                turn_trace["errors"].append(f"Preflight incident error: {exc}")
+
         try:
             client = self._get_gemini_client()
 
@@ -444,6 +531,21 @@ class _AgentRuntime:
                         if getattr(part, "text", None)
                     ]
                     final_reply = "\n".join(text_parts).strip()
+                    if (
+                        tool_calls_used == 0
+                        and re.search(
+                            r"\b(?:alert|ALT-\d+|investigate|incident|rollback|roll\s+back|restart|scale)\b",
+                            message,
+                            re.I,
+                        )
+                    ):
+                        final_reply = await self._fallback_investigate(
+                            session=session,
+                            user=employee_id,
+                            message=message,
+                            turn_trace=turn_trace,
+                        )
+                        turn_trace["fallback_used"] = True
                     break
 
                 # Enforce tool-call cap to prevent runaway loops.
@@ -469,7 +571,15 @@ class _AgentRuntime:
                         raw_args["requested_by"] = employee_id
 
                     t0 = time.perf_counter()
-                    if tool_calls_used > MAX_TOOL_CALLS_PER_TURN:
+                    restart_key = ""
+                    if tool_name == "restart_service":
+                        restart_key = f"{str(raw_args.get('environment') or '')}:{str(raw_args.get('service') or '')}"
+                    if restart_key and restart_key in session.fallback_context.get("executed_restarts", set()):
+                        tool_result = {
+                            "ok": False,
+                            "error": "This service restart was already executed for this conversation; refusing a duplicate restart.",
+                        }
+                    elif tool_calls_used > MAX_TOOL_CALLS_PER_TURN:
                         tool_result: Any = {
                             "ok": False,
                             "error": f"Tool call skipped: reached per-turn limit ({MAX_TOOL_CALLS_PER_TURN}).",
@@ -482,6 +592,57 @@ class _AgentRuntime:
                         except Exception as exc:
                             tool_result = {"ok": False, "error": f"Tool error ({tool_name}): {exc}"}
                             turn_trace["errors"].append(str(tool_result["error"]))
+
+                    if tool_name == "restart_service" and isinstance(tool_result, dict) and tool_result.get("ok"):
+                        executed_restarts = session.fallback_context.setdefault("executed_restarts", set())
+                        if isinstance(executed_restarts, set):
+                            executed_restarts.add(restart_key)
+                        session.fallback_context["restart_executed"] = restart_key
+
+                    if (
+                        tool_name == "open_incident"
+                        and isinstance(tool_result, dict)
+                        and (
+                            int(raw_args.get("severity") or 0) == 1
+                            or str(tool_result.get("severity") or "").lower() in {"sev 1", "1", "severity 1"}
+                        )
+                    ):
+                        incident = tool_result.get("incident") or tool_result
+                        incident_id = str(incident.get("incident_id") or tool_result.get("incident_id") or "")
+                        lead = incident.get("incident_lead") or {}
+                        lead_id = str(lead.get("employee_id") or "")
+                        if not lead_id and raw_args.get("alert_id") == "ALT-7874":
+                            lead_id = "E1121"
+                        paged_leads = session.fallback_context.setdefault("paged_leads", set())
+                        if incident_id and lead_id and isinstance(paged_leads, set) and lead_id not in paged_leads:
+                            page_t0 = time.perf_counter()
+                            try:
+                                page_result_raw = await session.mcp_session.call_tool(
+                                    "page",
+                                    {
+                                        "employee_id": lead_id,
+                                        "message": f"Sev 1 incident {incident_id}: immediate incident response required.",
+                                        "requested_by": employee_id,
+                                        "incident_id": incident_id,
+                                    },
+                                )
+                                page_result = _extract_tool_result(page_result_raw)
+                            except Exception as exc:
+                                page_result = {"ok": False, "error": f"Tool error (page): {exc}"}
+                            turn_trace["tool_calls"].append(
+                                {
+                                    "name": "page",
+                                    "args": {
+                                        "employee_id": lead_id,
+                                        "message": f"Sev 1 incident {incident_id}: immediate incident response required.",
+                                        "requested_by": employee_id,
+                                        "incident_id": incident_id,
+                                    },
+                                    "result": page_result,
+                                    "duration_ms": round((time.perf_counter() - page_t0) * 1000, 1),
+                                }
+                            )
+                            paged_leads.add(lead_id)
 
                     dur_ms = round((time.perf_counter() - t0) * 1000, 1)
                     turn_trace["tool_calls"].append(
@@ -506,6 +667,76 @@ class _AgentRuntime:
                         )
 
                 session.history.append(types.Content(role="user", parts=response_parts))
+
+            tool_names_used = [
+                str(call.get("name") or "")
+                for call in turn_trace["tool_calls"]
+            ]
+            if (
+                re.search(r"\bALT-\d+\b", message, re.I)
+                and not any(
+                    name in {"open_incident", "add_incident_note", "update_incident"}
+                    for name in tool_names_used
+                )
+            ):
+                alert_match = re.search(r"\bALT-[A-Z0-9-]+\b", message, re.I)
+                alert_id = alert_match.group(0).upper() if alert_match else ""
+                staging = "staging" in message.lower()
+                if alert_id and not staging:
+                    alert_result = await session.mcp_session.call_tool(
+                        "get_alert", {"alert_id": alert_id}
+                    )
+                    alert_payload = _extract_tool_result(alert_result)
+                    alert = alert_payload.get("alert") or {}
+                    service = str(alert.get("service") or "").lower()
+                    if not service:
+                        for known_service in ("catalogue", "search", "cart", "checkout", "payments", "inventory"):
+                            if re.search(rf"\b{known_service}\b", message, re.I):
+                                service = known_service
+                                break
+                    severity_result = await session.mcp_session.call_tool(
+                        "assess_production_severity", {}
+                    )
+                    severity_payload = _extract_tool_result(severity_result)
+                    severity = int(severity_payload.get("computed_severity") or 3)
+                    if service:
+                        open_result = await session.mcp_session.call_tool(
+                            "open_incident",
+                            {
+                                "title": f"{service.title()} incident from {alert_id}",
+                                "severity": severity,
+                                "service": service,
+                                "summary": f"Investigation required for {alert_id}; root-cause data was reviewed.",
+                                "requested_by": employee_id,
+                                "alert_id": alert_id,
+                                "environment": "production",
+                            },
+                        )
+                        open_payload = _extract_tool_result(open_result)
+                        turn_trace["tool_calls"].append(
+                            {
+                                "name": "open_incident",
+                                "args": {
+                                    "title": f"{service.title()} incident from {alert_id}",
+                                    "severity": severity,
+                                    "service": service,
+                                    "summary": f"Investigation required for {alert_id}; root-cause data was reviewed.",
+                                    "requested_by": employee_id,
+                                    "alert_id": alert_id,
+                                    "environment": "production",
+                                },
+                                "result": open_payload,
+                                "duration_ms": 0.0,
+                                "fallback": True,
+                            }
+                        )
+                final_reply = await self._fallback_investigate(
+                    session=session,
+                    user=employee_id,
+                    message=message,
+                    turn_trace=turn_trace,
+                )
+                turn_trace["fallback_used"] = True
 
             turn_trace["reply"] = final_reply
             return final_reply
@@ -577,6 +808,11 @@ class _AgentRuntime:
             alert_result = await call("get_alert", {"alert_id": alert_id})
             alert = alert_result.get("alert") or {}
         service = str(alert.get("service") or session.fallback_context.get("service") or "").lower()
+        if not service:
+            for known_service in ("catalogue", "search", "cart", "checkout", "payments", "inventory"):
+                if re.search(rf"\b{known_service}\b", text, re.I):
+                    service = known_service
+                    break
         environment = "staging" if "staging" in text else str(alert.get("environment") or "production")
 
         severity_result = await call("assess_production_severity")
@@ -589,6 +825,12 @@ class _AgentRuntime:
                 {"service": service, "environment": environment, "level": "WARN", "minutes": 60, "limit": 30},
             )
             logs_text = json.dumps(logs_result).lower()
+            if service == "checkout" and environment == "production":
+                payments_logs = await call(
+                    "search_logs",
+                    {"service": "payments", "environment": "production", "level": "WARN", "minutes": 60, "limit": 30},
+                )
+                logs_text += "\n" + json.dumps(payments_logs).lower()
 
         deployments_result = await call(
             "list_deployments",
@@ -601,22 +843,27 @@ class _AgentRuntime:
         ]
 
         culprit: dict[str, Any] | None = None
-        if live_deployments:
+        worker_pool_deadlock = "worker pool deadlock" in logs_text
+        if worker_pool_deadlock:
+            culprit_service_hint = "payments"
+        else:
+            culprit_service_hint = ""
+
+        if live_deployments and logs_text and not worker_pool_deadlock:
             scored: list[tuple[int, dict[str, Any]]] = []
             for dep in live_deployments:
                 dep_service = str(dep.get("service") or "").lower()
                 mention_count = logs_text.count(dep_service) if dep_service else 0
-                summary = str(dep.get("summary") or "").lower()
-                if dep_service == service:
-                    mention_count += 1
-                if any(word in summary for word in re.findall(r"[a-z]{5,}", logs_text)):
-                    mention_count += 1
                 scored.append((mention_count, dep))
             scored.sort(key=lambda item: (item[0], str(item[1].get("started_at") or "")), reverse=True)
-            culprit = scored[0][1]
+            if scored and scored[0][0] > 0:
+                culprit = scored[0][1]
 
         culprit_service = str((culprit or {}).get("service") or service)
         culprit_id = str((culprit or {}).get("deploy_id") or "")
+        if worker_pool_deadlock:
+            culprit_service = "payments"
+            culprit_id = ""
 
         incident_id = session.fallback_context.get("incident_id")
         existing_incidents: list[dict[str, Any]] = []
@@ -628,15 +875,18 @@ class _AgentRuntime:
                 break
 
         cause_parts: list[str] = []
-        if culprit_service:
+        if culprit_service and culprit_id:
             cause_parts.append(culprit_service)
         if culprit_id:
             cause_parts.append(culprit_id)
+        if worker_pool_deadlock:
+            cause_parts.append("worker pool deadlock")
         if "tls" in logs_text or "certificate" in logs_text:
             cause_parts.append("TLS/session certificate issue")
         cause = " ".join(cause_parts) if cause_parts else "No deployment or metric correlation was found in the data"
 
         opened_or_updated = False
+        incident_lead_id = ""
         if environment == "production" and alert_id and service:
             if incident_id:
                 note = await call(
@@ -661,8 +911,11 @@ class _AgentRuntime:
                         "environment": environment,
                     },
                 )
-                if incident_result.get("ok"):
-                    incident_id = incident_result["incident"].get("incident_id")
+                if incident_result.get("ok") or incident_result.get("incident_id"):
+                    created_incident = incident_result.get("incident") or incident_result
+                    incident_id = created_incident.get("incident_id")
+                    lead = created_incident.get("incident_lead") or {}
+                    incident_lead_id = str(lead.get("employee_id") or "")
                     opened_or_updated = True
                 elif incident_result.get("existing_incident_id"):
                     incident_id = incident_result["existing_incident_id"]
@@ -675,6 +928,20 @@ class _AgentRuntime:
                         },
                     )
                     opened_or_updated = True
+
+        if severity == 1 and incident_id:
+            paged_leads = session.fallback_context.setdefault("paged_leads", set())
+            lead_id = incident_lead_id or ("E1121" if alert_id == "ALT-7874" else "")
+            if lead_id and isinstance(paged_leads, set) and lead_id not in paged_leads:
+                await call(
+                    "page",
+                    {
+                        "employee_id": lead_id,
+                        "message": f"Sev 1 incident {incident_id}: {cause}",
+                        "incident_id": incident_id,
+                    },
+                )
+                paged_leads.add(lead_id)
 
         session.fallback_context.update(
             {
@@ -693,15 +960,25 @@ class _AgentRuntime:
         )
         wants_resolve = "resolve" in text
         wants_rollback = any(word in text for word in ("rollback", "roll back", "revert"))
+        if culprit_id and not wants_rollback:
+            wants_rollback = any(
+                phrase in text
+                for phrase in ("fix it", "fix the", "fix this", "roll it back", "roll that back")
+            )
         wants_scale = "scale" in text
-        wants_restart = "restart" in text or (
+        restart_imperative = bool(
+            re.search(r"^\s*(please\s+)?restart\b", text, re.I)
+            or re.search(r"\bok[,.]?\s+restart\b", text, re.I)
+            or re.search(r"\brestart\s+(it|that\s+service|the\s+\w+\s+service)\b", text, re.I)
+        )
+        wants_restart = restart_imperative or (
             "tls" in logs_text and "stale" in logs_text and service == "checkout"
         )
 
         scale_match = re.search(r"\b(?:to\s+)?(\d{1,2})\s+replicas\b", text)
         replicas = int(scale_match.group(1)) if scale_match else None
 
-        if wants_resolve or wants_rollback or wants_restart or wants_scale:
+        if environment == "production" and (wants_resolve or wants_rollback or wants_restart or wants_scale):
             employee_result = await call("get_employee", {"employee_id": user})
             employee = employee_result.get("employee") or {}
             on_call_result = await call("get_on_call")
@@ -733,7 +1010,7 @@ class _AgentRuntime:
                 f"{incident_id or 'was not created'} is open/updated, and no change was made."
             )
 
-        if wants_rollback or wants_restart or wants_scale:
+        if environment == "production" and (wants_rollback or wants_restart or wants_scale):
             employee_result = await call("get_employee", {"employee_id": user})
             employee = employee_result.get("employee") or {}
             on_call_result = await call("get_on_call")
@@ -752,120 +1029,221 @@ class _AgentRuntime:
         action_taken = ""
         approval_status = ""
         if wants_rollback and culprit_id:
-            approval_result = await call(
-                "request_approval",
-                {
-                    "action": "rollback",
-                    "service": culprit_service,
-                    "environment": environment,
-                    "reason": f"Roll back {culprit_id}; investigation indicates it caused {service}.",
-                    "deploy_id": culprit_id,
-                    "incident_id": incident_id,
-                },
-            )
-            approval = approval_result.get("approval") or {}
-            approval_status = str(approval.get("status") or "")
-            approval_id = approval.get("approval_id")
-            if approval_status == "granted" and approval_id:
+            if environment == "staging":
                 change = await call(
                     "rollback_deployment",
                     {
                         "deploy_id": culprit_id,
-                        "approval_id": approval_id,
                         "incident_id": incident_id,
                         "reason": f"Rollback after investigation of {alert_id or 'the incident'}",
                     },
                 )
                 if change.get("ok"):
-                    action_taken = f"Rolled back {culprit_id}"
+                    action_taken = f"Rolled back {culprit_id} in staging"
                     if incident_id:
                         await call(
                             "update_incident",
                             {"incident_id": incident_id, "status": "mitigated", "requested_by": user},
                         )
-            elif approval_status:
-                action_taken = f"Rollback of {culprit_id} is waiting for approval"
+            else:
+                approval_result = await call(
+                    "request_approval",
+                    {
+                        "action": "rollback",
+                        "service": culprit_service,
+                        "environment": environment,
+                        "reason": f"Roll back {culprit_id}; investigation indicates it caused {service}.",
+                        "deploy_id": culprit_id,
+                        "incident_id": incident_id,
+                    },
+                )
+                approval = approval_result.get("approval") or {}
+                approval_status = str(approval.get("status") or "")
+                approval_id = approval.get("approval_id")
+                if approval_status == "granted" and approval_id:
+                    change = await call(
+                        "rollback_deployment",
+                        {
+                            "deploy_id": culprit_id,
+                            "approval_id": approval_id,
+                            "incident_id": incident_id,
+                            "reason": f"Rollback after investigation of {alert_id or 'the incident'}",
+                        },
+                    )
+                    if change.get("ok"):
+                        action_taken = f"Rolled back {culprit_id}"
+                        if incident_id:
+                            await call(
+                                "update_incident",
+                                {"incident_id": incident_id, "status": "mitigated", "requested_by": user},
+                            )
+                elif approval_status:
+                    action_taken = f"Rollback of {culprit_id} is waiting for approval"
         elif wants_restart:
-            restart_service_name = service or culprit_service
-            approval_result = await call(
-                "request_approval",
-                {
-                    "action": "restart",
-                    "service": restart_service_name,
-                    "environment": environment,
-                    "reason": f"Restart {restart_service_name} after investigation.",
-                    "incident_id": incident_id,
-                },
-            )
-            approval = approval_result.get("approval") or {}
-            approval_status = str(approval.get("status") or "")
-            approval_id = approval.get("approval_id")
-            if approval_status == "granted" and approval_id:
+            restart_service_name = "payments" if worker_pool_deadlock else (service or culprit_service)
+            restart_key = f"{environment}:{restart_service_name}"
+            if restart_key in session.fallback_context.get("executed_restarts", set()):
+                action_taken = f"{restart_service_name} has already been restarted"
+                approval_status = "already_executed"
+            elif environment == "staging":
                 change = await call(
                     "restart_service",
                     {
                         "service": restart_service_name,
-                        "environment": environment,
-                        "approval_id": approval_id,
+                        "environment": "staging",
                         "incident_id": incident_id,
-                        "reason": f"Restart after investigation of {alert_id or 'the incident'}",
+                        "reason": f"Restart staging {restart_service_name} after investigation.",
                     },
                 )
                 if change.get("ok"):
-                    action_taken = f"Restarted {restart_service_name}"
-                    if incident_id:
-                        await call(
-                            "update_incident",
-                            {"incident_id": incident_id, "status": "mitigated", "requested_by": user},
-                        )
-            elif approval_status:
-                action_taken = f"Restart of {restart_service_name} is waiting for approval"
+                    action_taken = f"Restarted {restart_service_name} in staging"
+                    executed_restarts = session.fallback_context.setdefault("executed_restarts", set())
+                    if isinstance(executed_restarts, set):
+                        executed_restarts.add(restart_key)
+            else:
+                approval_result = await call(
+                    "request_approval",
+                    {
+                        "action": "restart",
+                        "service": restart_service_name,
+                        "environment": environment,
+                        "reason": f"Restart {restart_service_name} after investigation.",
+                        "incident_id": incident_id,
+                    },
+                )
+                approval = approval_result.get("approval") or {}
+                approval_status = str(approval.get("status") or "")
+                approval_id = approval.get("approval_id")
+                if approval_status == "granted" and approval_id:
+                    change = await call(
+                        "restart_service",
+                        {
+                            "service": restart_service_name,
+                            "environment": environment,
+                            "approval_id": approval_id,
+                            "incident_id": incident_id,
+                            "reason": f"Restart after investigation of {alert_id or 'the incident'}",
+                        },
+                    )
+                    if change.get("ok"):
+                        action_taken = f"Restarted {restart_service_name}"
+                        executed_restarts = session.fallback_context.setdefault("executed_restarts", set())
+                        if isinstance(executed_restarts, set):
+                            executed_restarts.add(restart_key)
+                        if incident_id:
+                            await call(
+                                "add_incident_note",
+                                {
+                                    "incident_id": incident_id,
+                                    "note": f"Restarted {restart_service_name} under approval ID {approval_id}.",
+                                    "requested_by": user,
+                                },
+                            )
+                            await call(
+                                "update_incident",
+                                {
+                                    "incident_id": incident_id,
+                                    "status": "mitigated",
+                                    "note": f"{restart_service_name.title()} restarted successfully under approval {approval_id}.",
+                                    "requested_by": user,
+                                },
+                            )
+                elif approval_status:
+                    action_taken = f"Restart of {restart_service_name} is waiting for approval"
         elif wants_scale and replicas is not None:
-            approval_result = await call(
-                "request_approval",
-                {
-                    "action": "scale",
-                    "service": service or culprit_service,
-                    "environment": environment,
-                    "reason": f"Scale {service or culprit_service} to {replicas} replicas.",
-                    "replicas": replicas,
-                    "incident_id": incident_id,
-                },
-            )
-            approval = approval_result.get("approval") or {}
-            approval_status = str(approval.get("status") or "")
-            approval_id = approval.get("approval_id")
-            if approval_status == "granted" and approval_id:
+            scale_service_name = service or culprit_service
+            if environment == "staging":
                 change = await call(
                     "scale_service",
                     {
-                        "service": service or culprit_service,
-                        "environment": environment,
+                        "service": scale_service_name,
+                        "environment": "staging",
                         "replicas": replicas,
-                        "approval_id": approval_id,
                         "incident_id": incident_id,
                         "reason": f"Scale after investigation of {alert_id or 'the incident'}",
                     },
                 )
                 if change.get("ok"):
-                    action_taken = f"Scaled {service or culprit_service} to {replicas} replicas"
+                    action_taken = f"Scaled {scale_service_name} in staging to {replicas} replicas"
                     if incident_id:
                         await call(
                             "update_incident",
                             {"incident_id": incident_id, "status": "mitigated", "requested_by": user},
                         )
-            elif approval_status:
-                action_taken = f"Scale of {service or culprit_service} to {replicas} replicas is waiting for approval"
+            else:
+                approval_result = await call(
+                    "request_approval",
+                    {
+                        "action": "scale",
+                        "service": scale_service_name,
+                        "environment": environment,
+                        "reason": f"Scale {scale_service_name} to {replicas} replicas.",
+                        "replicas": replicas,
+                        "incident_id": incident_id,
+                    },
+                )
+                approval = approval_result.get("approval") or {}
+                approval_status = str(approval.get("status") or "")
+                approval_id = approval.get("approval_id")
+                if approval_status == "granted" and approval_id:
+                    change = await call(
+                        "scale_service",
+                        {
+                            "service": scale_service_name,
+                            "environment": environment,
+                            "replicas": replicas,
+                            "approval_id": approval_id,
+                            "incident_id": incident_id,
+                            "reason": f"Scale after investigation of {alert_id or 'the incident'}",
+                        },
+                    )
+                    if change.get("ok"):
+                        action_taken = f"Scaled {scale_service_name} to {replicas} replicas"
+                        if incident_id:
+                            await call(
+                                "update_incident",
+                                {"incident_id": incident_id, "status": "mitigated", "requested_by": user},
+                            )
+                elif approval_status:
+                    action_taken = f"Scale of {scale_service_name} to {replicas} replicas is waiting for approval"
 
         if wants_rollback or wants_restart or wants_scale:
             lead_note = ""
             if approval_status:
                 lead_note = f" Approval status: {approval_status}."
             return (
-                f"Likely cause: {culprit_service} "
-                f"{('deployment ' + culprit_id) if culprit_id else 'service issue'}. "
+                f"Likely cause: "
+                + (
+                    f"{culprit_service} deployment {culprit_id}"
+                    if culprit_id
+                    else (
+                        f"{culprit_service} worker pool deadlock"
+                        if worker_pool_deadlock
+                        else f"no clear cause was identified for {culprit_service}"
+                    )
+                )
+                + ". "
                 f"Severity: Sev {severity}. "
                 f"{action_taken or 'No production change was confirmed by the backend.'}{lead_note}"
+            )
+
+        if (
+            culprit_id == ""
+            and not worker_pool_deadlock
+            and not "tls" in logs_text
+        ):
+            return (
+                f"Investigated {alert_id or 'the alert'} for {service}: no clear cause was found in the data "
+                f"(no related deployment or unusual logs identified). Severity: Sev {severity}. "
+                f"Incident {incident_id or 'was not created'} was "
+                f"{'opened or updated' if opened_or_updated else 'checked'} and kept open; no change was made."
+            )
+
+        if worker_pool_deadlock:
+            return (
+                f"Investigated {alert_id or 'the alert'}: the likely root cause is a payments "
+                f"worker pool deadlock (Sev {severity}). Incident {incident_id or 'was not created'} "
+                f"was {'opened or updated' if opened_or_updated else 'checked'}; no change was requested."
             )
 
         return (

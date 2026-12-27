@@ -949,6 +949,16 @@ def open_incident(
             alert_id=alert_id,
             environment=env,
         )
+        if sev == 1:
+            lead = incident.get("incident_lead") or {}
+            lead_id = str(lead.get("employee_id") or "")
+            if lead_id:
+                backend.page(
+                    employee_id=lead_id,
+                    message=f"Sev 1 incident {incident['incident_id']}: immediate incident response required.",
+                    requested_by=requested_by,
+                    incident_id=incident["incident_id"],
+                )
         return {"ok": True, "incident": incident}
     except Exception as exc:
         return _backend_error(exc)
